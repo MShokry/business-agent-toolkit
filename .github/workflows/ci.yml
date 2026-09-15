@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scaffolder and guard hook smoke test
+        run: bash test/smoke.sh
+      - name: Structural script fixtures
+        run: bash test/structure.sh
+      - name: End-to-end lifecycle (no LLM calls)
+        run: bash test/lifecycle.sh
+      - name: Cross-file invariants
+        run: bash test/invariants.sh
+      - name: Syntax and ShellCheck (errors only)
+        run: |
+          for f in bin/init.sh scripts/*.sh test/*.sh templates/adapters/claude/files/.claude/hooks/pex-guard.sh.tmpl; do bash -n "$f"; done
+          shellcheck --version >/dev/null 2>&1 || { echo "shellcheck not installed; skipping"; exit 0; }
+          shellcheck --severity=error -x bin/init.sh scripts/*.sh test/*.sh
+          shellcheck --severity=error --shell=bash templates/adapters/claude/files/.claude/hooks/pex-guard.sh.tmpl

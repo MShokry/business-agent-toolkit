@@ -1,0 +1,55 @@
+# Pre-execution team: project defaults for __PROJECT_NAME__.
+#
+# key=value, one per line, last occurrence wins. Read by scripts/pex/*.sh as
+# data; never sourced as shell. Every initiative confirms or narrows the data
+# handling values at Gate 1 (`pex.sh policy`), and the sponsor records the
+# profile (`pex.sh profile`). Edit this file deliberately and commit it: it is
+# project policy, not machine state.
+
+# --- data handling ---------------------------------------------------------------
+# Model providers allowed to process stakeholder and business information.
+# Initiatives may only narrow this list.
+allowed_providers=__ALLOWED_PROVIDERS__
+# Content that must never enter model context or durable artifacts.
+# Initiatives may add categories, never remove them.
+prohibited_content=secrets,credentials,personal-data,payment-data,confidential-marked
+redaction_rule=replace prohibited values with [REDACTED:<category>] before they reach model context or any artifact
+# Extended regex for project-specific prohibited shapes (customer ids, internal
+# hostnames, ...), scanned at freeze in addition to built-in secret shapes.
+# Category names above are policy; only patterns are machine-checked.
+prohibited_patterns=
+# Compliance or security frameworks every initiative must address (comma list).
+compliance_frameworks=none
+
+# --- workflow ------------------------------------------------------------------------
+# mermaid | plantuml | structurizr | text-only
+diagram_format=mermaid
+# git-reference: execution reads the committed handoff bundle at a commit SHA.
+handoff_consumption=git-reference
+# Maximum Horizon: now slices per initiative.
+wip_active_slices=1
+# The capacity allowed to cancel, supersede, or reopen approved baselines.
+supersession_authority=sponsor
+# fail-closed: sensitive initiatives cannot be authorized for handoff.
+# Set to enabled only after the documented live sensitive acceptance run passes.
+sensitive_workflows=fail-closed
+# Direct-human receipt sources. user-turn = the human's own message in the
+# current lead session. Add a human-controlled system (for example git-commit)
+# only if humans, not agents, write to it.
+receipt_sources=user-turn
+max_acceptance_criteria=7
+question_batch_size=5
+# required: Gate 5 also needs the delivery representative's feasibility
+# confirmation (a solo requester may hold delivery-rep). not-required skips it.
+delivery_feasibility=required
+# Claude guard hook: yes = review files are written only by the matching
+# reviewer subagent (identified by agent_type). no = any session may add a new
+# review pass. Keep yes unless the live acceptance run shows agent_type missing.
+review_write_requires_agent_type=yes
+
+# --- execution toolkit the handoff targets ------------------------------------------
+agent_toolkit_version=__AGENT_TOOLKIT_VERSION__
+agent_toolkit_commit=__AGENT_TOOLKIT_COMMIT__
+
+# --- adapters ------------------------------------------------------------------------
+lead_adapter=__ADAPTERS__

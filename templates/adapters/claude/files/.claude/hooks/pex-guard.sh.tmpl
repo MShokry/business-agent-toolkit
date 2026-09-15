@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+#
+# pex-guard.sh: Claude Code PreToolUse guard for the pre-execution team.
+#
+# Denies (exit 2, reason on stderr) tool calls that would bypass
+# scripts/pex/pex.sh:
+#   - Edit/Write to an initiative's MANIFEST.md, anything under baselines/, a
+#     decision record that is already proposed, an earlier review pass once a
+#     later pass exists, the provenance stamp, the project policy file, the
+#     pex.sh transaction lock/work file, the guard's own Claude Code bindings
+#     (.claude/settings*.json, .claude/hooks/*), or scripts/pex/* — applies to
+#     every session, including the lead with no agent_type;
+#   - review passes (.discovery/I-*/reviews/<gate>-NNN.md) written by anyone
+#     other than the matching reviewer role, unless the project has opted out
+#     in pex.config (see below);
+#   - the same targets reached through a symlink: Write/Edit/MultiEdit targets
+#     are also resolved to a physical path (readlink loop, then the deepest
+#     existing parent directory via `cd -P`) and every rule above is checked
+#     against both the lexical and the physical relative path;
+#   - for pre-execution subagents (agent_type pex-*): any write outside the
+#     role charter's paths, and any state-changing pex.sh command (the
+#     subcommand is extracted with surrounding quotes stripped, so a quoted
+#     form does not slip through);
+#   - Bash commands that mention a protected path other than through a single,
+#     unchained scripts/pex/pex.sh call or a redirect-free read-only command
+#     (or pipeline of them); bulk filesystem operations (rm, cp, mv, rsync,
+#     tar, ln, chmod, chown, touch, truncate, dd, install, unzip, patch, or
+#     find -delete/-exec) that mention .discovery at all; and any command that
+#     sets or exports PEX_ROOT (pex.sh would then operate on a copied tree).
+#
+# review_write_requires_agent_type in .discovery/pex.config (default: yes,
+# i.e. the check above applies) lets a project opt back into the old,
+# agent_type-blind behaviour (anyone may add a new pass; earlier passes stay
+# closed by number).
+#
+# Limits, stated plainly (docs/ADAPTERS.md in the toolkit repository):
+#   - it sees only tool calls Claude Code routes through PreToolUse;
+#   - per-role scoping, including the review-pass reviewer check, works only
+#     when the runtime includes agent_type in the hook input; without it,
+#     only the global rules apply. UNVERIFIED until the live acceptance run
+#     (docs/ACCEPTANCE-RUN.md checks A3/A5) observes it;
+#   - Bash detection is pattern matching, not a sandbox: it recognizes a
+#     fixed denylist of mutating programs and a fixed allowlist of read-only
+#     ones. A writer program not on either list (an unfamiliar language
+#     runtime, a new CLI tool, a static binary) that touches a path which
+#     does not itself match a protected-path token is not caught. Physical
+#     path resolution covers ordinary symlinks; it does not defend against
+#     bind mounts, hardlinks, TOCTOU races between this check and the actual
+#     write, or a target filesystem the runtime cannot readlink/cd into;
+#   - a hook that reads correctly is not proof it is enforced.
+
+set -u
+
+INPUT="$(cat)"
+
+get() { # $1 = jq path, $2 = bare key for the sed fallback
+  if [ -z "${PEX_GUARD_NO_JQ:-}" ] && command -v jq >/dev/null 2>&1; then
+    printf '%s' "$INPUT" | jq -r "$1 // empty" 2>/dev/null
+  else
+    printf '%s' "$INPUT" | tr '\n' ' ' | sed -nE 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -1
+  fi
+}
+
+deny() {
+  printf 'pex-guard: denied — %s\n' "$*" >&2
+  exit 2
+}
+
+TOOL="$(get .tool_name tool_name)"
+AGENT="$(get .agent_type agent_type)"
+CWD="$(get .cwd cwd)"
+ROOT="${CLAUDE_PROJECT_DIR:-${CWD:-$(pwd)}}"
+
+# Lexically normalize a path relative to the project root; never touches disk.
+relpath() {
+  local p="$1"
+  case "$p" in /*) ;; *) p="${CWD:-$ROOT}/$p" ;; esac
+  p="$(printf '%s' "$p" | awk -F/ '{
+    n = 0
+    for (i = 1; i <= NF; i++) {
+      if ($i == "" || $i == ".") continue
+      if ($i == "..") { if (n > 0) n--; continue }
+      s[++n] = $i
+    }
+    out = ""
+    for (i = 1; i <= n; i++) out = out "/" s[i]
+    print out
+  }')"
+  case "$p" in
+    "$ROOT"/*) printf '%s' "${p#"$ROOT"/}" ;;
+    */.discovery/*) printf '.discovery/%s' "${p#*/.discovery/}" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+# Physically resolve a (possibly relative) path relative to the project root:
+# follow a symlink chain on the target itself, then resolve the deepest
+# existing parent directory with cd -P. Prints a path relative to the
+# physically-resolved root, or an absolute path if it escapes that root.
+physrelpath() {
+  local p="$1" hop=0 link dir base proot
+  case "$p" in /*) ;; *) p="${CWD:-$ROOT}/$p" ;; esac
+  while [ -L "$p" ] && [ "$hop" -lt 20 ]; do
+    hop=$((hop + 1))
+    link="$(readlink "$p" 2>/dev/null)" || break
+    case "$link" in
+      /*) p="$link" ;;
+      *) p="$(dirname "$p")/$link" ;;
+    esac
+  done
+  dir="$p"; base=""
+  while [ -n "$dir" ] && [ "$dir" != "/" ] && [ ! -d "$dir" ]; do
+    if [ -n "$base" ]; then base="$(basename "$dir")/$base"; else base="$(basename "$dir")"; fi
+    dir="$(dirname "$dir")"
+  done
+  if [ -d "$dir" ]; then
+    dir="$(cd -P "$dir" 2>/dev/null && pwd -P)"
+  fi
+  if [ -n "$base" ] && [ -n "$dir" ]; then
+    p="$dir/$base"
+  else
+    p="$dir"
+  fi
+  proot="$(cd -P "$ROOT" 2>/dev/null && pwd -P)"
+  case "$p" in
+    "$proot"/*) printf '%s' "${p#"$proot"/}" ;;
+    "$proot") printf '.' ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+is_proposed() { # rel path of a decision record
+  local init dec
+  init="${1#.discovery/}"; init="${init%%/*}"
+  dec="$(basename "$1" .md)"
+  grep -q "^| $dec |" "$ROOT/.discovery/$init/MANIFEST.md" 2>/dev/null
+}
+
+later_pass_exists() { # rel path of reviews/<gate>-NNN.md
+  local dir base gate n f m
+  dir="$ROOT/$(dirname "$1")"
+  base="$(basename "$1" .md)"
+  gate="${base%-*}"; n="${base##*-}"
+  for f in "$dir/$gate"-[0-9][0-9][0-9].md; do
+    [ -e "$f" ] || continue
+    m="$(basename "$f" .md)"; m="${m##*-}"
+    [ $((10#$m)) -gt $((10#$n)) ] && return 0
+  done
+  return 1
+}
+
+review_requires_agent_type() { # prints "yes" or "no"; default yes (fail closed)
+  local v
+  v="$(sed -nE 's/^[[:space:]]*review_write_requires_agent_type[[:space:]]*=[[:space:]]*(.*)[[:space:]]*$/\1/p' \
+       "$ROOT/.discovery/pex.config" 2>/dev/null | tail -1)"
+  case "$v" in
+    no|No|NO|false|False|0) printf 'no' ;;
+    *) printf 'yes' ;;
+  esac
+}
+
+review_gate_check() { # rel path of reviews/<gate>-NNN.md; denies on mismatch
+  local r="$1" gate need
+  [ "$(review_requires_agent_type)" = "no" ] && return 0
+  gate="$(basename "$r")"; gate="${gate%-*}"
+  case "$gate" in
+    requirements|readiness) need=pex-independent-challenger ;;
+    design) need=pex-architecture-reviewer ;;
+    *) return 0 ;;
+  esac
+  [ "$AGENT" = "$need" ] && return 0
+  deny "reviews/$(basename "$r") may be written only by agent_type=$need (set review_write_requires_agent_type=no in .discovery/pex.config for the old behaviour where anyone may add a new pass; per-role agent_type identification is UNVERIFIED until docs/ACCEPTANCE-RUN.md checks A3/A5 are run)"
+}
+
+# All protected-path denials for Write/Edit/MultiEdit/NotebookEdit targets.
+# Called once with the lexical relative path and once with the physical one.
+check_path_rules() {
+  local r="$1"
+  [ -n "$r" ] || return 0
+  case "$r" in
+    .discovery/.toolkit-version)
+      deny "the provenance stamp is written once by bin/init.sh" ;;
+    .discovery/pex.config)
+      deny "project policy is edited by humans outside the agent session" ;;
+    .discovery/.pex.lock|.discovery/.pex.lock/*)
+      deny "pex.sh's transaction lock is not writable directly" ;;
+    .discovery/I-*/.MANIFEST.md.work)
+      deny "pex.sh's transaction working copy is not writable directly" ;;
+    .discovery/I-*/MANIFEST.md)
+      deny "only scripts/pex/pex.sh writes MANIFEST.md; the lead runs the matching pex.sh command" ;;
+    .discovery/I-*/baselines/*)
+      deny "frozen baselines are immutable; change the draft and let the lead run pex.sh freeze" ;;
+    .claude/settings.json|.claude/settings.local.json|.claude/hooks/*)
+      deny "the guard hook and its Claude Code bindings protect themselves; edit the toolkit source, not the installed copy" ;;
+    scripts/pex/*)
+      deny "scripts/pex/* is the single-writer script and its checks; edit the toolkit source, not the installed copy" ;;
+    .discovery/I-*/decisions/DEC-*.md)
+      if is_proposed "$r"; then
+        deny "$(basename "$r") is proposed and append-only; write a new DEC that supersedes it (pex.sh decide/decision-supersede append records)"
+      fi ;;
+    .discovery/I-*/reviews/*-[0-9][0-9][0-9].md)
+      if later_pass_exists "$r"; then
+        deny "an earlier review pass is closed by number in a later pass, never edited"
+      fi
+      review_gate_check "$r" ;;
+  esac
+}
+
+READONLY_PROGS='cat|head|tail|less|wc|grep|rg|ls|stat|file|diff|cmp|shasum|sha256sum'
+
+is_pex_sh_call() { # $1 = full command; true if a single, unchained pex.sh call
+  case "$1" in
+    *';'*|*'&'*|*'|'*|*'`'*|*'$('*|*'>'*|*'<'*) return 1 ;;
+  esac
+  printf '%s' "$1" | grep -qE '^[[:space:]]*(bash[[:space:]]+)?(\./)?scripts/pex/pex\.sh([[:space:]]|$)'
+}
+
+is_readonly_segment() { # $1 = one trimmed pipeline segment
+  case "$1" in
+    git\ *)
+      printf '%s' "$1" | grep -qE '^git[[:space:]]+(show|log|diff|status|ls-files|rev-parse|blame)([[:space:]]|$)' ;;
+    *)
+      printf '%s' "$1" | grep -qE "^(${READONLY_PROGS})([[:space:]]|\$)" ;;
+  esac
+}
+
+is_readonly_pipeline() { # $1 = full command; true if unchained-but-for-|, redirect-free, every segment read-only
+  local cmd="$1" rest seg
+  case "$cmd" in
+    *';'*|*'&'*|*'`'*|*'$('*|*'>'*|*'<'*) return 1 ;;
+  esac
+  rest="$cmd"
+  while :; do
+    case "$rest" in
+      *'|'*)
+        seg="${rest%%|*}"
+        rest="${rest#*|}"
+        ;;
+      *)
+        seg="$rest"
+        rest=""
+        ;;
+    esac
+    seg="$(printf '%s' "$seg" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    is_readonly_segment "$seg" || return 1
+    [ -z "$rest" ] && break
+  done
+  return 0
+}
+
+bash_cmd_is_safe() { # $1 = full command; either a bare pex.sh call, or an all-read-only pipeline
+  is_pex_sh_call "$1" && return 0
+  is_readonly_pipeline "$1" && return 0
+  return 1
+}
+
+case "$AGENT" in pex-*) ROLE="$AGENT" ;; *) ROLE="" ;; esac
+
+case "$TOOL" in
+  Write|Edit|MultiEdit|NotebookEdit)
+    FILE="$(get '.tool_input.file_path // .tool_input.notebook_path' file_path)"
+    if [ -z "$FILE" ]; then
+      case "$INPUT" in *.discovery/*) deny "could not read the target path of a write that mentions .discovery/ (failing closed)" ;; esac
+      exit 0
+    fi
+    REL="$(relpath "$FILE")"
+    PREL="$(physrelpath "$FILE")"
+
+    check_path_rules "$REL"
+    [ "$PREL" = "$REL" ] || check_path_rules "$PREL"
+
+    case "$REL" in
+      .discovery/*)
+        case "$PREL" in
+          /*) deny "the write target's physical path escapes the project root while the given path is inside .discovery (failing closed)" ;;
+        esac ;;
+    esac
+
+    if [ -n "$ROLE" ]; then
+      ALLOWED=0
+      case "$ROLE:$REL" in
+        pex-business-analyst:.discovery/I-*/drafts/0[0-2]-*.md) ALLOWED=1 ;;
+        pex-business-analyst:.discovery/I-*/decisions/DEC-*.md) ALLOWED=1 ;;
+        pex-researcher:.discovery/I-*/evidence/SRC-*.md) ALLOWED=1 ;;
+        pex-independent-challenger:.discovery/I-*/reviews/requirements-[0-9][0-9][0-9].md) ALLOWED=1 ;;
+        pex-independent-challenger:.discovery/I-*/reviews/readiness-[0-9][0-9][0-9].md) ALLOWED=1 ;;
+        pex-system-designer:.discovery/I-*/drafts/0[3-5]-*.md) ALLOWED=1 ;;
+        pex-system-designer:.discovery/I-*/drafts/adr/ADR-*.md) ALLOWED=1 ;;
+        pex-system-designer:.discovery/I-*/decisions/DEC-*.md) ALLOWED=1 ;;
+        pex-architecture-reviewer:.discovery/I-*/reviews/design-[0-9][0-9][0-9].md) ALLOWED=1 ;;
+        pex-delivery-slicer:.discovery/I-*/drafts/0[67]-*.md) ALLOWED=1 ;;
+      esac
+      [ "$ALLOWED" -eq 1 ] || deny "$ROLE may not write $REL; it is outside that role charter's write scope"
+    fi
+    exit 0 ;;
+
+  Bash)
+    CMD="$(get .tool_input.command command)"
+    [ -n "$CMD" ] || CMD="$INPUT"
+
+    # A copied/redirected PEX_ROOT would make pex.sh operate on a tree this
+    # guard never checked.
+    if printf '%s' "$CMD" | grep -qE '(^|[;&|[:space:]])(export[[:space:]]+)?PEX_ROOT='; then
+      deny "this command sets or exports PEX_ROOT; pex.sh must operate on the project root, not a copied or overridden tree"
+    fi
+
+    if [ -n "$ROLE" ]; then
+      # One "pex.sh <token>" match per line; the heredoc keeps deny in this shell.
+      while IFS= read -r raw; do
+        [ -n "$raw" ] || continue
+        sub="$(printf '%s' "$raw" | awk '{ print $2 }')"
+        sub="$(printf '%s' "$sub" | sed -E "s/^[\\\\\"']+//; s/[\\\\\"']+\$//")"
+        case "$sub" in
+          status|trace|verify-bundle|check-drift|map|-h|--help) ;;
+          *) deny "$ROLE may not run 'pex.sh $sub'; only the lead runs state-changing pex.sh commands — request the transition in your reply" ;;
+        esac
+      done <<EOF
+$(printf '%s' "$CMD" | grep -oE 'pex\.sh[[:space:]]+[^[:space:]]+' || true)
+EOF
+    fi
+
+    # Bulk filesystem operations on the whole .discovery tree bypass every
+    # path-based rule below; catch the mutating program + .discovery mention
+    # regardless of which specific file it names (git is intentionally not
+    # in this list).
+    if printf '%s' "$CMD" | grep -qE '(^|[;&|`[:space:]]|\$\()(rm|rmdir|cp|mv|rsync|tar|ln|chmod|chown|touch|truncate|dd|install|unzip|patch)([[:space:]]|$)' \
+       && printf '%s' "$CMD" | grep -qE '\.discovery([^A-Za-z0-9_]|$)'; then
+      deny "this command runs a bulk filesystem operation that mentions .discovery outside scripts/pex/pex.sh"
+    fi
+    if printf '%s' "$CMD" | grep -qE '(^|[;&|`[:space:]]|\$\()find([[:space:]]|$)' \
+       && printf '%s' "$CMD" | grep -qE '(^|[[:space:]])-(delete|exec)([[:space:]]|$)' \
+       && printf '%s' "$CMD" | grep -qE '\.discovery([^A-Za-z0-9_]|$)'; then
+      deny "this command runs find with -delete/-exec and mentions .discovery outside scripts/pex/pex.sh"
+    fi
+
+    # Any other mention of a protected path must go through a single,
+    # unchained scripts/pex/pex.sh call, or a redirect-free read-only
+    # command (or pipeline of them) — anything else is a heuristic-evading
+    # writer (python3 -c, perl, node, awk > file, ...).
+    if printf '%s' "$CMD" | grep -qE 'MANIFEST\.md|/baselines/|/decisions/DEC-|\.toolkit-version|\.pex\.lock|\.MANIFEST\.md\.work|pex\.config|\.claude/settings|\.claude/hooks|scripts/pex/'; then
+      if ! bash_cmd_is_safe "$CMD"; then
+        deny "this command mentions a protected path; only a single, unchained scripts/pex/pex.sh call, or a redirect-free read-only command (cat/head/tail/less/wc/grep/rg/ls/stat/file/diff/cmp/shasum/sha256sum, or git show/log/diff/status/ls-files/rev-parse/blame), may touch it directly"
+      fi
+    fi
+    exit 0 ;;
+esac
+
+exit 0
